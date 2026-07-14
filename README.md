@@ -89,24 +89,40 @@ python -m eagle_eyes.mcp_server
 
 ### Does this work on PDFs?
 
-Not directly yet — `describe()` expects an image (PNG/JPEG/etc.), not a PDF.
-Tested (2026-07-14): feeding a raw `.pdf` straight into `describe()` makes
-the **local** GLM-OCR tier reject it outright (`HTTP 500: Invalid uri
-format: data:application/pdf;base64`). Interestingly, the **OpenRouter**
-fallback tier (`google/gemini-2.5-flash-lite`) happens to read a raw PDF
-correctly anyway — Gemini has native PDF understanding — but relying on
-that means behavior differs depending on which tier ends up serving the
-request, which isn't something to depend on.
+Yes — `describe_pdf()` (also wired into `eagle-eyes describe file.pdf` and
+the MCP server):
 
-**Rasterize pages first** for consistent behavior across all three tiers:
 ```bash
-pdftoppm -png -r 150 document.pdf page   # -> page-1.png, page-2.png, ...
-eagle-eyes describe page-*.png --batch --out-dir ./descriptions
+eagle-eyes describe document.pdf                       # digital PDF -> prints to stdout
+eagle-eyes describe scanned.pdf --out-dir ./descriptions  # multi-page -> one file per page
 ```
-Verified working end-to-end this way, including on a 1275×1650px page
-(2726 vision tokens) through the local tier. Native multi-page PDF support
-(auto-rasterize + describe each page) is on the roadmap below, not built
-yet — see the design note there for the planned approach.
+
+Each page is decided **independently**: pages with a real embedded text
+layer are read via `pdftotext` (free, instant, 100% accurate, zero vision
+model calls). Pages without one are rasterized (`pdftoppm`) and routed
+through the same three-tier `describe()` fallback used for images. This
+means mixed documents — e.g. a digital cover page in front of scanned
+content, or a scanned page with a text footer/watermark/Bates stamp —
+are handled correctly: verified end-to-end (2026-07-14) against a 2-page
+PDF with a real digital page 1 and an image-only page 2 — page 1 came
+back via `pdftotext` in ~0ms, page 2 was correctly rasterized and OCR'd
+through the local tier. An earlier design that decided digital-vs-scanned
+**per document** instead of per page would have silently missed the
+scanned page in that exact case — caught by an independent Opus review
+before shipping, not discovered in production.
+
+**Known limitations:**
+- On a page with a text layer, only the text is read — an embedded image,
+  diagram, or chart on that same page is not seen. Vision OCR only runs
+  on pages with no usable text layer at all.
+- Password-protected PDFs raise a clear error rather than being
+  misdetected as "no pages."
+- A safety limit (`--pdf-max-pages`, default 50, also
+  `EAGLE_EYES_PDF_MAX_PAGES`) refuses large PDFs upfront — a big scanned
+  document can trigger one vision-model call per page, some possibly
+  hitting a paid cloud fallback tier, and this shouldn't happen silently.
+
+Requires `pdfinfo`/`pdftotext`/`pdftoppm` (poppler-utils) — see SETUP.md.
 
 ## Integrations
 
@@ -152,19 +168,12 @@ wider release:
   `EAGLE_EYES_FORCE_GPU=0` disables it. AMD/Intel Vulkan paths aren't
   verified yet — they may just work, or may hit a different variant of the
   same underlying issue).
-- Native PDF support — not built yet, but the design is settled: **don't
-  reach for a dedicated PDF-OCR ML model** (MinerU, dots.ocr,
-  PaddleOCR-VL — real added dependencies, built for high-volume/complex
-  layout pipelines that this tool doesn't need). Instead, a `describe_pdf()`
-  should (1) try `pdftotext file.pdf -` first — most "digital" PDFs
-  (exported from Word, LaTeX, invoicing software, web pages) already have
-  an embedded text layer; extracting it is instant, free, and 100% accurate
-  since there's no OCR guessing at all; (2) only fall back to
-  `pdftoppm`-rasterize + the existing three-tier `describe()` per page when
-  that text layer is empty/garbage (i.e. an actually scanned/photographed
-  document). Both `pdftotext` and `pdftoppm` are poppler-utils — already a
-  dependency, no new install. See "Does this work on PDFs?" above for the
-  manual rasterize-first workflow this replaces once built.
+- ~~Native PDF support~~ — **done**, see "Does this work on PDFs?" above
+  (`describe_pdf()`, per-page digital/scanned detection, page-count safety
+  limit). Parallel per-page cloud fallback for large scanned PDFs isn't
+  built (sequential today, same as image batching above) — fine for the
+  50-page default safety limit, worth revisiting if that limit gets
+  raised for a real use case.
 
 Contributions and issues welcome once this goes public.
 

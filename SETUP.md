@@ -100,7 +100,20 @@ curl -s https://openrouter.ai/api/v1/models | python3 -c \
 Override via `EAGLE_EYES_OLLAMA_VISION_MODEL` / `EAGLE_EYES_OPENROUTER_VISION_MODEL`
 env vars, or `ollama_model=` / `openrouter_model=` passed to `describe()`.
 
-## 5. Verify end-to-end
+## 5. PDF support
+
+`describe_pdf()` (and `eagle-eyes describe file.pdf`) needs three
+poppler-utils tools: `pdfinfo`, `pdftotext`, `pdftoppm`. All three ship in
+the same package as the `pdftoppm` already used for the manual
+rasterize-then-describe workflow, so if you've followed this guide in
+order you likely already have them:
+```bash
+sudo apt install poppler-utils   # Debian/Ubuntu; already present on this dev machine
+```
+No Python dependency — everything's invoked as a subprocess with list
+args (no shell), same security posture as the rest of this repo.
+
+## 6. Verify end-to-end
 
 ```bash
 .venv/bin/eagle-eyes -v server start
@@ -112,7 +125,7 @@ env vars, or `ollama_model=` / `openrouter_model=` passed to `describe()`.
 The `-v` flag logs which backend served the request and why any fallback
 fired.
 
-## 6. Idle shutdown
+## 7. Idle shutdown
 
 The local server self-shuts-down after `EAGLE_EYES_IDLE_TIMEOUT` seconds of
 inactivity (default 900 = 15 min) via a watchdog thread started in the

@@ -18,6 +18,9 @@ import json
 import logging
 import mimetypes
 import os
+import shutil
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,10 +91,11 @@ class DescribeError(RuntimeError):
 @dataclass
 class Result:
     text: str
-    backend: str  # "local" | "ollama_cloud" | "openrouter"
+    backend: str  # "local" | "ollama_cloud" | "openrouter" | "pdftotext"
     model: str
     latency_s: float
     fallback_reason: str | None = None
+    page: int | None = None  # set by describe_pdf() for multi-page results
 
 
 def _load_keys() -> dict:
@@ -234,8 +238,15 @@ def describe(
     prompt: str = OCR_PROMPT,
     ollama_model: str = DEFAULT_OLLAMA_VISION_MODEL,
     openrouter_model: str = DEFAULT_OPENROUTER_VISION_MODEL,
+    skip_local: bool = False,
 ) -> Result:
-    """Describe/transcribe an image, falling through local -> Ollama Cloud -> OpenRouter."""
+    """Describe/transcribe an image, falling through local -> Ollama Cloud -> OpenRouter.
+
+    skip_local: skip the local tier entirely and go straight to Ollama
+    Cloud. Used by describe_pdf() once local has failed on an earlier page
+    in the same document, so a broken local server doesn't cost a fresh
+    COLD_START_GRACE_SECONDS timeout on every remaining page.
+    """
     image_path = Path(image_path)
     if not image_path.exists():
         raise DescribeError(f"image not found: {image_path}")
@@ -243,13 +254,16 @@ def describe(
     keys = _load_keys()
     fallback_reason = None
 
-    try:
-        result = _try_local(image_path, prompt)
-        _log(result)
-        return result
-    except (DescribeError, requests.RequestException, server.ServerError) as e:
-        fallback_reason = f"local failed: {e}"
-        logger.warning(fallback_reason)
+    if skip_local:
+        fallback_reason = "local skipped (already failed earlier this run)"
+    else:
+        try:
+            result = _try_local(image_path, prompt)
+            _log(result)
+            return result
+        except (DescribeError, requests.RequestException, server.ServerError) as e:
+            fallback_reason = f"local failed: {e}"
+            logger.warning(fallback_reason)
 
     try:
         result = _try_ollama_cloud(image_path, prompt, ollama_model, keys)
@@ -273,4 +287,198 @@ def _log(result: Result) -> None:
     msg = f"backend={result.backend} model={result.model} latency={result.latency_s:.2f}s"
     if result.fallback_reason:
         msg += f" fallback_reason={result.fallback_reason!r}"
+    if result.page is not None:
+        msg += f" page={result.page}"
     logger.info(msg)
+
+
+# =============================================================================
+# PDF support
+#
+# Design (see repo README for the full writeup): don't add a dedicated
+# PDF-OCR ML model. Try pdftotext first — most "digital" PDFs already have
+# an embedded text layer (free, instant, 100% accurate, zero OCR risk).
+# Only fall back to pdftoppm-rasterize + the existing three-tier describe()
+# for pages that are actually scanned/image-only.
+#
+# The digital-vs-scanned decision is made PER PAGE, not per document. An
+# earlier draft decided per-document and had a real bug: a scanned PDF with
+# a text footer/watermark/digital cover page (extremely common — Bates
+# stamps, "CONFIDENTIAL" footers, a cover sheet in front of a scanned
+# contract) would clear a whole-document text threshold and silently return
+# only that stray text while the real scanned body was never read.
+# =============================================================================
+
+MIN_PAGE_TEXT_LAYER_CHARS = 20
+DEFAULT_PDF_MAX_PAGES = int(os.environ.get("EAGLE_EYES_PDF_MAX_PAGES", "50"))
+
+
+def _require_tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise DescribeError(f"'{name}' not found — install poppler-utils (e.g. `sudo apt install poppler-utils`)")
+    return path
+
+
+def _get_pdf_page_count(pdf_path: Path) -> int:
+    _require_tool("pdfinfo")
+    try:
+        proc = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired as e:
+        raise DescribeError(f"pdfinfo timed out on {pdf_path}") from e
+    except OSError as e:
+        raise DescribeError(f"pdfinfo failed to run: {e}") from e
+    if proc.returncode != 0:
+        raise DescribeError(f"pdfinfo failed on {pdf_path}: {proc.stderr.strip()[:300]}")
+    for line in proc.stdout.splitlines():
+        if line.startswith("Pages:"):
+            return int(line.split(":", 1)[1].strip())
+    raise DescribeError(f"could not determine page count for {pdf_path}")
+
+
+def _split_pdftotext_output(stdout: str, expected_page_count: int) -> list[str] | None:
+    """Split pdftotext's whole-document output into per-page text.
+
+    Pure function (no I/O) so it's unit-testable without mocking a
+    subprocess. pdftotext emits exactly (page_count - 1) form-feed (\\f)
+    characters as page separators for a well-formed PDF. Returns None if
+    the split doesn't match the expected page count (from pdfinfo) —
+    signals the caller to distrust the split and rasterize every page
+    instead of risking a misaligned page/text mapping.
+    """
+    pages = stdout.split("\f")
+    if pages and pages[-1] == "":
+        pages = pages[:-1]
+    if len(pages) != expected_page_count:
+        return None
+    return pages
+
+
+def _extract_pdf_page_texts(pdf_path: Path, page_count: int) -> list[str]:
+    _require_tool("pdftotext")
+    try:
+        proc = subprocess.run(["pdftotext", str(pdf_path), "-"], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        logger.warning("pdftotext timed out on %s — treating every page as scanned", pdf_path)
+        return [""] * page_count
+    except OSError as e:
+        raise DescribeError(f"pdftotext failed to run: {e}") from e
+
+    if proc.returncode != 0:
+        stderr_lower = proc.stderr.lower()
+        if "password" in stderr_lower:
+            raise DescribeError(f"{pdf_path} appears to be password-protected: {proc.stderr.strip()[:200]}")
+        # Other non-fatal pdftotext failures (e.g. copy-protected but still
+        # renderable) — fall through and let pdftoppm try instead.
+        logger.warning("pdftotext failed on %s (%s) — treating every page as scanned", pdf_path, proc.stderr.strip()[:200])
+        return [""] * page_count
+
+    pages = _split_pdftotext_output(proc.stdout, page_count)
+    if pages is None:
+        logger.warning(
+            "pdftotext page split didn't match pdfinfo's page count (%d) for %s — "
+            "treating every page as scanned",
+            page_count, pdf_path,
+        )
+        return [""] * page_count
+    return pages
+
+
+def _has_meaningful_text(text: str) -> bool:
+    return len(text.strip()) >= MIN_PAGE_TEXT_LAYER_CHARS
+
+
+def _rasterize_pdf_page(pdf_path: Path, page_num: int, dpi: int, out_dir: Path) -> Path:
+    _require_tool("pdftoppm")
+    prefix = out_dir / f"page-{page_num:04d}"
+    try:
+        proc = subprocess.run(
+            [
+                "pdftoppm", "-png", "-r", str(dpi),
+                "-f", str(page_num), "-l", str(page_num),
+                str(pdf_path), str(prefix),
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise DescribeError(f"pdftoppm timed out rasterizing page {page_num} of {pdf_path}") from e
+    except OSError as e:
+        raise DescribeError(f"pdftoppm failed to run: {e}") from e
+    if proc.returncode != 0:
+        raise DescribeError(f"pdftoppm failed on page {page_num} of {pdf_path}: {proc.stderr.strip()[:300]}")
+    matches = sorted(out_dir.glob(f"{prefix.name}*.png"))
+    if not matches:
+        raise DescribeError(f"pdftoppm produced no image for page {page_num} of {pdf_path}")
+    return matches[0]
+
+
+def describe_pdf(
+    pdf_path: str | Path,
+    prompt: str = OCR_PROMPT,
+    ollama_model: str = DEFAULT_OLLAMA_VISION_MODEL,
+    openrouter_model: str = DEFAULT_OPENROUTER_VISION_MODEL,
+    raster_dpi: int = 150,
+    max_pages: int = DEFAULT_PDF_MAX_PAGES,
+) -> list[Result]:
+    """Describe/transcribe a PDF, page by page.
+
+    Each page is decided independently: pages with a real embedded text
+    layer are read directly via pdftotext (free, instant, no vision model
+    involved). Pages without one are rasterized and routed through the
+    existing three-tier describe() fallback. Mixed digital/scanned
+    documents (e.g. a text cover page in front of scanned content) are
+    handled correctly because the decision is per page, not per document.
+
+    Raises DescribeError before doing any work if the PDF has more than
+    max_pages pages — a large scanned PDF can trigger many slow, possibly
+    paid, vision-model calls; this is a safety limit, not a silent cap.
+    """
+    pdf_path = Path(pdf_path)
+    if not pdf_path.exists():
+        raise DescribeError(f"PDF not found: {pdf_path}")
+
+    page_count = _get_pdf_page_count(pdf_path)
+    if page_count == 0:
+        raise DescribeError(f"{pdf_path} has no pages")
+    if page_count > max_pages:
+        raise DescribeError(
+            f"{pdf_path} has {page_count} pages, exceeding the {max_pages}-page safety limit "
+            f"(override via max_pages=... / --pdf-max-pages / EAGLE_EYES_PDF_MAX_PAGES) — "
+            f"large scanned PDFs can trigger many slow/paid cloud-fallback calls"
+        )
+    logger.info("describe_pdf: %s has %d page(s)", pdf_path, page_count)
+
+    page_texts = _extract_pdf_page_texts(pdf_path, page_count)
+
+    results: list[Result] = []
+    tmp_dir: Path | None = None
+    local_failed = False
+    try:
+        for i, text in enumerate(page_texts):
+            page_num = i + 1
+            if _has_meaningful_text(text):
+                result = Result(
+                    text=text.strip(),
+                    backend="pdftotext",
+                    model="pdftotext-textlayer",
+                    latency_s=0.0,
+                    page=page_num,
+                )
+            else:
+                if tmp_dir is None:
+                    tmp_dir = Path(tempfile.mkdtemp(prefix="eagle-eyes-pdf-"))
+                page_image = _rasterize_pdf_page(pdf_path, page_num, raster_dpi, tmp_dir)
+                result = describe(
+                    page_image, prompt=prompt, ollama_model=ollama_model,
+                    openrouter_model=openrouter_model, skip_local=local_failed,
+                )
+                result.page = page_num
+                if result.backend != "local":
+                    local_failed = True
+            _log(result)
+            results.append(result)
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return results

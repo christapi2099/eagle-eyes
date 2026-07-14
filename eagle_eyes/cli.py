@@ -13,21 +13,32 @@ from . import describe as describe_mod
 from . import server
 
 
-def _write_markdown(image_path: Path, result: describe_mod.Result, out_dir: Path | None) -> Path:
-    target_dir = out_dir if out_dir else image_path.parent
+def _write_markdown(
+    source_path: Path, result: describe_mod.Result, out_dir: Path | None, multi: bool = False
+) -> Path:
+    target_dir = out_dir if out_dir else source_path.parent
     target_dir.mkdir(parents=True, exist_ok=True)
-    out_path = target_dir / f"{image_path.stem}.description.md"
-    frontmatter = (
-        "---\n"
-        f"source: {image_path}\n"
-        f"backend: {result.backend}\n"
-        f"model: {result.model}\n"
-        f"latency_s: {result.latency_s:.2f}\n"
-        f"generated_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n"
-        + (f"fallback_reason: {result.fallback_reason!r}\n" if result.fallback_reason else "")
-        + "---\n\n"
-    )
-    out_path.write_text(frontmatter + result.text + "\n")
+    # Page-suffix the filename only when writing multiple files for one PDF —
+    # a single-page result (a plain image, or a one-page PDF) keeps the plain
+    # <stem>.description.md name.
+    stem = f"{source_path.stem}-page-{result.page}" if multi and result.page is not None else source_path.stem
+    out_path = target_dir / f"{stem}.description.md"
+
+    lines = [
+        "---",
+        f"source: {source_path}",
+        f"backend: {result.backend}",
+        f"model: {result.model}",
+        f"latency_s: {result.latency_s:.2f}",
+    ]
+    if result.page is not None:
+        lines.append(f"page: {result.page}")
+    lines.append(f"generated_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}")
+    if result.fallback_reason:
+        lines.append(f"fallback_reason: {result.fallback_reason!r}")
+    lines.append("---\n")
+
+    out_path.write_text("\n".join(lines) + "\n" + result.text + "\n")
     return out_path
 
 
@@ -39,17 +50,29 @@ def cmd_describe(args: argparse.Namespace) -> int:
     exit_code = 0
     for path in paths:
         try:
-            result = describe_mod.describe(path, prompt=prompt)
+            if path.suffix.lower() == ".pdf":
+                results = describe_mod.describe_pdf(
+                    path, prompt=prompt, raster_dpi=args.pdf_dpi, max_pages=args.pdf_max_pages
+                )
+            else:
+                results = [describe_mod.describe(path, prompt=prompt)]
         except describe_mod.DescribeError as e:
             print(f"ERROR describing {path}: {e}", file=sys.stderr)
             exit_code = 1
             continue
 
-        if args.batch or out_dir or len(paths) > 1:
-            out_path = _write_markdown(path, result, out_dir)
+        if len(results) > 1:
+            # Genuinely multi-page — always write files, one per page.
+            # Dumping a multi-page document to stdout by default isn't
+            # reasonable, so --batch is a no-op here (see --help).
+            for result in results:
+                out_path = _write_markdown(path, result, out_dir, multi=True)
+                print(str(out_path))
+        elif args.batch or out_dir or len(paths) > 1:
+            out_path = _write_markdown(path, results[0], out_dir)
             print(str(out_path))
         else:
-            print(result.text)
+            print(results[0].text)
     return exit_code
 
 
@@ -70,11 +93,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="enable info-level logging")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_describe = sub.add_parser("describe", help="describe/transcribe one or more images")
-    p_describe.add_argument("paths", nargs="+", help="image file path(s)")
-    p_describe.add_argument("--batch", action="store_true", help="force writing .description.md files")
+    p_describe = sub.add_parser("describe", help="describe/transcribe one or more images or PDFs")
+    p_describe.add_argument("paths", nargs="+", help="image or PDF file path(s)")
+    p_describe.add_argument(
+        "--batch", action="store_true",
+        help="force writing .description.md files (ignored for genuinely multi-page PDFs, which always write files)",
+    )
     p_describe.add_argument("--out-dir", help="directory to write .description.md files into")
     p_describe.add_argument("--prompt", help="override the default OCR/description prompt")
+    p_describe.add_argument(
+        "--pdf-dpi", type=int, default=150,
+        help="rasterization DPI for scanned PDF pages (default: 150; raise for dense/small-print scans)",
+    )
+    p_describe.add_argument(
+        "--pdf-max-pages", type=int, default=describe_mod.DEFAULT_PDF_MAX_PAGES,
+        help=f"refuse to process a PDF with more pages than this (default: {describe_mod.DEFAULT_PDF_MAX_PAGES}, "
+        "also settable via EAGLE_EYES_PDF_MAX_PAGES) — a safety limit against large scanned PDFs "
+        "triggering many slow/paid cloud-fallback calls",
+    )
     p_describe.set_defaults(func=cmd_describe)
 
     p_server = sub.add_parser("server", help="manage the local llama-server")
