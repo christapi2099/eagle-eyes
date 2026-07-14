@@ -50,11 +50,19 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 #     trials for barely more cost — safer default.
 #   - OpenRouter: google/gemini-2.5-flash-lite ($0.10/$0.40 per M
 #     prompt/completion) was accurate across repeated trials and fast
-#     (~1.5-2.3s). openai/gpt-5-nano — despite looking cheap on paper — flat
+#     (~1.5-2.5s). openai/gpt-5-nano — despite looking cheap on paper — flat
 #     out FAILED the same test (empty response after 43s); do not use it
 #     here. qwen/qwen3-vl-8b-instruct was equally accurate and fast but
 #     ~15% pricier; worth trying if flash-lite ever proves too weak on
-#     dense/non-Latin-script documents (Qwen-VL is OCR-specialized).
+#     dense/non-Latin-script documents (Qwen-VL is OCR-specialized). All
+#     three z-ai/glm-*v models (4.5v, 4.6v, 5v-turbo) were also tested and
+#     came back accurate/reliable — no correctness issue like gpt-5-nano or
+#     gemma3:4b — but every one was slower AND pricier than flash-lite
+#     (glm-4.6v: 4.4-4.6s, $0.30/$0.90; glm-4.5v: 7.8-8.5s, $0.60/$1.80;
+#     glm-5v-turbo: 3.6-5.2s, $1.20/$4.00 — nicest formatting, priciest by
+#     far). No case to switch; glm-4.6v is the pick if you need a GLM-family
+#     vision fallback specifically. Note GLM has no vision-capable model on
+#     Ollama Cloud at all (see above) — this is OpenRouter-only.
 DEFAULT_OLLAMA_VISION_MODEL = os.environ.get("EAGLE_EYES_OLLAMA_VISION_MODEL", "gemma3:12b")
 DEFAULT_OPENROUTER_VISION_MODEL = os.environ.get(
     "EAGLE_EYES_OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash-lite"

@@ -26,6 +26,16 @@ Every call logs which backend served it, the latency, and — if a fallback
 fired — why, so you can tell "used the free local model" apart from "burned
 a cloud credit" apart from "everything's on fire."
 
+**Local-tier accuracy check (2026-07-14):** ran the local GLM-OCR model
+against a synthetic invoice image (table, prices, dates) 4 times — 100%
+correct transcription every time, ~1.8s warm / ~10s cold (CPU-only on a
+laptop with no working GPU offload for this model, see SETUP.md). For
+comparison, the cheapest cloud candidates tested for the fallback tiers
+(`gemma3:4b`, `openai/gpt-5-nano`) both had real failures on the same image
+(a dropped word, and an empty response respectively) — the free local model
+matched or beat them on accuracy while also being free and private. Full
+comparison in `eagle_eyes/describe.py`.
+
 ## Why local-first
 
 Running the OCR model locally means:
