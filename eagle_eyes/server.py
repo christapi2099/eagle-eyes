@@ -62,14 +62,24 @@ def _has_nvidia_gpu() -> bool:
 def _gpu_offload_requested() -> bool:
     """GPU offload is opt-in (EAGLE_EYES_FORCE_GPU=1), not the default.
 
-    Reason: some NVIDIA Vulkan driver versions (observed: 535.309.01 with a
-    T600, 4GB VRAM) fail to allocate the vision-encoder compute graph buffer
-    via llama.cpp's Vulkan backend even when plenty of VRAM is nominally
-    free, and even when pinned to the discrete GPU alone — the process dies
-    on the first real image request, *after* the health check already
-    reported ready. CPU inference for this 0.9B model is fast enough
-    (~4s/image measured) to be a safe default; GPU is an explicit opt-in for
-    machines where Vulkan offload is verified to work.
+    History: this originally crashed on this machine (NVIDIA T600, 4GB VRAM,
+    driver 535.309.01) with ErrorOutOfDeviceMemory allocating the ~500MB
+    vision-encoder compute buffer, even with VRAM nominally free. That
+    looked like a Vulkan driver bug but turned out NOT to be one — it's a
+    known llama.cpp bug (ggml-org/llama.cpp#18181): --fit auto-budgeting
+    reserves VRAM for LLM weights + KV cache at load time but not for the
+    vision encoder's buffer, which only allocates lazily on the first real
+    image request. Uncapped, GLM-OCR's default KV cache consumed most of
+    the 4GB before that buffer ever got a chance. GPU_CTX_SIZE (see
+    _spawn_server) fixes this by capping context size to leave headroom —
+    verified working (zero crashes, ~1.0-1.3s warm vs CPU's ~1.8s) across
+    repeated real requests, including large images (2700+ vision tokens).
+
+    Kept opt-in anyway: this fix is verified on one machine/driver/GPU
+    combination, not proven universal. CPU is a safe, still-fast default
+    (~1.8s/image warm) for anyone who hasn't verified GPU offload works on
+    their own hardware; EAGLE_EYES_FORCE_GPU=1 is a one-line opt-in once you
+    have.
     """
     return _has_nvidia_gpu() and os.environ.get("EAGLE_EYES_FORCE_GPU") == "1"
 
@@ -220,6 +230,21 @@ def _select_vulkan_device(binary: Path) -> str | None:
     return None
 
 
+# GPU context-size cap. Root cause (confirmed via testing, not the driver
+# theory this originally assumed — see server module docstring below):
+# llama.cpp's --fit auto-budgeting reserves VRAM for LLM weights + KV cache
+# at load time but NOT for the vision-encoder's compute-graph buffer, which
+# is only allocated lazily on the first real image request (llama.cpp
+# issue #18181). With no explicit --ctx-size, GLM-OCR defaulted to a large
+# KV cache (n_ctx_slot in the tens of thousands) that consumed most of the
+# T600's 4GB by the time the ~500MB vision buffer tried to allocate, causing
+# ErrorOutOfDeviceMemory. Capping --ctx-size leaves headroom for it.
+# Verified: 4096 and 8192 both work reliably (tested against images up to
+# 2726 vision tokens); GPU warm latency (~1.0-1.3s) beats CPU (~1.8s) on
+# small images with zero crashes across repeated real requests.
+GPU_CTX_SIZE = os.environ.get("EAGLE_EYES_GPU_CTX_SIZE", "8192")
+
+
 def _spawn_server(force_cpu: bool = False) -> None:
     binary = resolve_llama_server_binary()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -240,6 +265,7 @@ def _spawn_server(force_cpu: bool = False) -> None:
         device = _select_vulkan_device(binary)
         if device:
             cmd += ["--device", device]
+        cmd += ["--ctx-size", GPU_CTX_SIZE]
     env = dict(os.environ)
     # so the release's bundled shared libs (libggml*.so etc.) resolve at runtime
     env["LD_LIBRARY_PATH"] = f"{BIN_DIR}:{env.get('LD_LIBRARY_PATH', '')}"

@@ -27,24 +27,36 @@ The model (`ggml-org/GLM-OCR-GGUF`, ~1GB including the mmproj vision
 projector) is downloaded by `llama-server -hf` on first start, cached under
 `~/.cache/huggingface/hub/`.
 
-## 3. GPU offload (optional)
+## 3. GPU offload (optional but recommended once verified)
 
 **CPU is the default**, and it's fast enough for this model: ~4-8s cold
 start (server spin-up + first inference), well under 1s per image once
-warm. GPU offload is opt-in via:
+warm (~1.8s on a slower run). GPU offload is opt-in via:
 
 ```bash
 export EAGLE_EYES_FORCE_GPU=1
 ```
 
-Why opt-in rather than default: on the original dev machine (NVIDIA T600
-Laptop, 4GB VRAM, driver 535.309.01), llama.cpp's Vulkan backend crashed
-allocating the vision-encoder compute graph buffer on the very first real
-image request — *after* the health check had already reported the server
-ready. If you hit this, the `eagle_eyes.describe` module auto-recovers by
-forcing a one-shot CPU restart and retrying, but it costs an extra ~8s on
-that first request. If your GPU/driver combination handles Vulkan compute
-reliably, `EAGLE_EYES_FORCE_GPU=1` should just work and be faster.
+**Update, verified working on the original dev machine (NVIDIA T600
+Laptop, 4GB VRAM, driver 535.309.01):** this used to crash with
+`ErrorOutOfDeviceMemory` allocating the vision-encoder buffer on the first
+real image request. That looked like a Vulkan driver bug but isn't one —
+it's a known llama.cpp bug ([ggml-org/llama.cpp#18181](https://github.com/ggml-org/llama.cpp/issues/18181)):
+`--fit` auto-budgeting reserves VRAM for the LLM weights + KV cache at load
+time, but not for the vision encoder's compute buffer, which only
+allocates lazily on the first real image request. Uncapped, GLM-OCR's
+default KV cache ate most of the 4GB before that buffer got a chance.
+Eagle Eyes now caps `--ctx-size` when GPU offload is on (`GPU_CTX_SIZE` in
+`eagle_eyes/server.py`, default 8192, override via
+`EAGLE_EYES_GPU_CTX_SIZE`) specifically to leave headroom for it — verified
+with zero crashes across repeated real requests, including large images
+(2700+ vision tokens), with GPU warm latency (~0.9-1.3s) beating CPU
+(~0.9-1.8s) by roughly 2x on this hardware.
+
+Still opt-in rather than default: verified on one machine/driver/GPU
+combination, not proven universal. If you hit a crash anyway on different
+hardware, `eagle_eyes.describe` auto-recovers with a one-shot CPU restart
+and retry (costs an extra ~8s on that request), so it's safe to try.
 
 To debug GPU issues directly:
 ```bash

@@ -28,13 +28,13 @@ a cloud credit" apart from "everything's on fire."
 
 **Local-tier accuracy check (2026-07-14):** ran the local GLM-OCR model
 against a synthetic invoice image (table, prices, dates) 4 times — 100%
-correct transcription every time, ~1.8s warm / ~10s cold (CPU-only on a
-laptop with no working GPU offload for this model, see SETUP.md). For
-comparison, the cheapest cloud candidates tested for the fallback tiers
-(`gemma3:4b`, `openai/gpt-5-nano`) both had real failures on the same image
-(a dropped word, and an empty response respectively) — the free local model
-matched or beat them on accuracy while also being free and private. Full
-comparison in `eagle_eyes/describe.py`.
+correct transcription every time, ~0.9-1.8s warm depending on CPU vs GPU
+(see SETUP.md — GPU offload was originally crash-prone but is now fixed and
+verified). For comparison, the cheapest cloud candidates tested for the
+fallback tiers (`gemma3:4b`, `openai/gpt-5-nano`) both had real failures on
+the same image (a dropped word, and an empty response respectively) — the
+free local model matched or beat them on accuracy while also being free
+and private. Full comparison in `eagle_eyes/describe.py`.
 
 ## Why local-first
 
@@ -87,6 +87,27 @@ pip install -e ".[mcp]"
 python -m eagle_eyes.mcp_server
 ```
 
+### Does this work on PDFs?
+
+Not directly yet — `describe()` expects an image (PNG/JPEG/etc.), not a PDF.
+Tested (2026-07-14): feeding a raw `.pdf` straight into `describe()` makes
+the **local** GLM-OCR tier reject it outright (`HTTP 500: Invalid uri
+format: data:application/pdf;base64`). Interestingly, the **OpenRouter**
+fallback tier (`google/gemini-2.5-flash-lite`) happens to read a raw PDF
+correctly anyway — Gemini has native PDF understanding — but relying on
+that means behavior differs depending on which tier ends up serving the
+request, which isn't something to depend on.
+
+**Rasterize pages first** for consistent behavior across all three tiers:
+```bash
+pdftoppm -png -r 150 document.pdf page   # -> page-1.png, page-2.png, ...
+eagle-eyes describe page-*.png --batch --out-dir ./descriptions
+```
+Verified working end-to-end this way, including on a 1275×1650px page
+(2726 vision tokens) through the local tier. Native multi-page PDF support
+(auto-rasterize + describe each page) is on the roadmap below, not built
+yet.
+
 ## Integrations
 
 - **OpenCode** — a plugin tool (`vision_describe`) plus a message-transform
@@ -124,9 +145,14 @@ wider release:
   manually).
 - Parallel cloud batching for large image sets (currently sequential by
   design — see `eagle_eyes/describe.py`).
-- Verified support for AMD/Intel GPU offload paths (currently CPU-default
-  due to an NVIDIA Vulkan driver issue on the original dev machine — GPU
-  offload is opt-in via `EAGLE_EYES_FORCE_GPU=1`, see `eagle_eyes/server.py`).
+- Verified support for AMD/Intel GPU offload paths (NVIDIA Vulkan is
+  verified working — a suspected driver bug turned out to be a known
+  llama.cpp memory-budgeting issue, fixed by capping context size, see
+  SETUP.md — but GPU offload stays opt-in via `EAGLE_EYES_FORCE_GPU=1`
+  until verified on other GPU vendors too).
+- Native multi-page PDF support (rasterize pages, run describe() per page)
+  — not built yet; feed pre-rasterized page images (e.g. via `pdftoppm`)
+  for now. See "Does this work on PDFs?" below.
 
 Contributions and issues welcome once this goes public.
 
