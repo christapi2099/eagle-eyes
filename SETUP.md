@@ -66,11 +66,15 @@ from environment variables or from `~/Documents/apikeysopenrouterdeepseek`
 
 Defaults (verified 2026-07-14 against live `https://ollama.com/v1/models`
 and `https://openrouter.ai/api/v1/models` + `models.dev` capability
-metadata — not guessed): **`gemma3:4b`** on Ollama Cloud (cheapest
-confirmed vision-capable model actually hosted there — note `qwen3-vl`
-does *not* exist on Ollama Cloud, and every `glm-*` entry there is
-text-only), and **`google/gemini-2.5-flash-lite`** on OpenRouter. These
-catalogs change over time — re-check with:
+metadata, AND an actual OCR accuracy test against a synthetic invoice image
+— not picked from a spec sheet alone): **`gemma3:12b`** on Ollama Cloud,
+and **`google/gemini-2.5-flash-lite`** on OpenRouter. Notes from testing:
+`qwen3-vl` does *not* exist on Ollama Cloud, every `glm-*` entry there is
+text-only, `gemma3:4b` (cheaper) dropped a word on the test invoice and hit
+upstream 429 rate-limits on repeat calls, and `openai/gpt-5-nano` (cheap on
+paper) returned an empty response entirely — see the comment above
+`DEFAULT_OLLAMA_VISION_MODEL` in `eagle_eyes/describe.py` for the full
+writeup. These catalogs change over time — re-check with:
 ```bash
 curl -s https://ollama.com/v1/models | python3 -m json.tool
 curl -s https://openrouter.ai/api/v1/models | python3 -c \

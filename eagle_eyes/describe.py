@@ -35,18 +35,27 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # openrouter_model=...), or the env vars below, if you want a different cloud
 # fallback model.
 #
-# Verified 2026-07-14 against the live catalogs (not guessed):
+# Verified 2026-07-14 against the live catalogs AND an actual OCR accuracy
+# test (a synthetic invoice image with a table, prices, and dates) — not
+# picked from a spec sheet alone:
 #   - Ollama Cloud /v1/models + models.dev capability metadata: "qwen3-vl"
 #     does NOT exist on Ollama Cloud at all. Every zhipu/glm-* entry hosted
 #     there is text-only (matches the `glm` skill's "GLM-5.2 is text-only"
 #     note). Confirmed vision-capable + hosted: gemma3:4b/12b/27b, gemma4:31b,
 #     gemini-3-flash-preview, kimi-k2.5, kimi-k2.6, mistral-large-3,
-#     qwen3.5:397b. gemma3:4b is the cheapest of those (smallest model).
-#   - OpenRouter /v1/models pricing: google/gemini-2.5-flash-lite
-#     ($0.10/$0.40 per M prompt/completion) is meaningfully cheaper than
-#     google/gemini-2.5-flash ($0.30/$2.50) for the same reliable provider
-#     family, and still vision-capable.
-DEFAULT_OLLAMA_VISION_MODEL = os.environ.get("EAGLE_EYES_OLLAMA_VISION_MODEL", "gemma3:4b")
+#     qwen3.5:397b. gemma3:4b (the cheapest) DROPPED A WORD on the invoice
+#     test and hit upstream 429 rate-limits on repeat calls (OpenRouter's
+#     gemma-3-4b-it, same weights, backed by DeepInfra) — disqualified
+#     despite being cheapest. gemma3:12b was accurate across repeated
+#     trials for barely more cost — safer default.
+#   - OpenRouter: google/gemini-2.5-flash-lite ($0.10/$0.40 per M
+#     prompt/completion) was accurate across repeated trials and fast
+#     (~1.5-2.3s). openai/gpt-5-nano — despite looking cheap on paper — flat
+#     out FAILED the same test (empty response after 43s); do not use it
+#     here. qwen/qwen3-vl-8b-instruct was equally accurate and fast but
+#     ~15% pricier; worth trying if flash-lite ever proves too weak on
+#     dense/non-Latin-script documents (Qwen-VL is OCR-specialized).
+DEFAULT_OLLAMA_VISION_MODEL = os.environ.get("EAGLE_EYES_OLLAMA_VISION_MODEL", "gemma3:12b")
 DEFAULT_OPENROUTER_VISION_MODEL = os.environ.get(
     "EAGLE_EYES_OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash-lite"
 )
