@@ -1,0 +1,249 @@
+"""Three-tier vision dispatch: local GLM-OCR -> Ollama Cloud -> OpenRouter.
+
+Tier 1 (local): free, private, ~1GB VRAM. Used first always.
+Tier 2 (Ollama Cloud): cheap vision-capable cloud model, used when the local
+    server is unreachable, times out, or returns a low-content/garbage
+    response despite a 200.
+Tier 3 (OpenRouter): used when Ollama Cloud specifically fails due to
+    exhausted subscription credits (HTTP 402 / quota-style error body), or
+    when Ollama Cloud itself is unreachable.
+
+Every call logs one line: backend, latency, and — if a fallback fired — why.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import mimetypes
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import requests
+
+from . import server
+
+KEYS_FILE = Path.home() / "Documents" / "apikeysopenrouterdeepseek"
+
+OLLAMA_CLOUD_URL = "https://ollama.com/v1/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# Vision-capable, low-cost defaults. Override via describe(..., ollama_model=...,
+# openrouter_model=...), or the env vars below, if you want a different cloud
+# fallback model.
+DEFAULT_OLLAMA_VISION_MODEL = os.environ.get(
+    "EAGLE_EYES_OLLAMA_VISION_MODEL", "qwen3-vl:8b"
+)  # verify against `ollama list` / ollama.com/v1/models
+DEFAULT_OPENROUTER_VISION_MODEL = os.environ.get(
+    "EAGLE_EYES_OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash"
+)
+
+OCR_PROMPT = (
+    "You are an OCR and image-understanding engine. Transcribe all readable "
+    "text in this image exactly as it appears, preserving structure (tables, "
+    "lists, headings) as Markdown. If the image contains little or no "
+    "readable text, instead give a concise, factual description of what the "
+    "image shows. Output only the transcription/description — no preamble."
+)
+
+LOW_CONTENT_CHAR_THRESHOLD = 8
+
+logger = logging.getLogger("eagle_eyes")
+
+
+class DescribeError(RuntimeError):
+    pass
+
+
+@dataclass
+class Result:
+    text: str
+    backend: str  # "local" | "ollama_cloud" | "openrouter"
+    model: str
+    latency_s: float
+    fallback_reason: str | None = None
+
+
+def _load_keys() -> dict:
+    keys = {}
+    if KEYS_FILE.exists():
+        for line in KEYS_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                keys[k.strip()] = v.strip()
+    return keys
+
+
+def _encode_image(image_path: Path) -> str:
+    mime, _ = mimetypes.guess_type(str(image_path))
+    mime = mime or "image/png"
+    data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{data}"
+
+
+def _build_payload(model: str, image_data_url: str, prompt: str) -> dict:
+    return {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 2048,
+    }
+
+
+def _is_low_content(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) < LOW_CONTENT_CHAR_THRESHOLD:
+        return True
+    refusal_markers = ("i cannot", "i can't", "i'm unable", "no image")
+    return stripped.lower().startswith(refusal_markers)
+
+
+def _is_credit_exhausted(status_code: int, body_text: str) -> bool:
+    if status_code == 402:
+        return True
+    lowered = body_text.lower()
+    return any(term in lowered for term in ("insufficient credit", "insufficient_quota", "quota exceeded", "out of credits"))
+
+
+def _post(url: str, payload: dict, headers: dict, timeout: float) -> tuple[int, str]:
+    resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    return resp.status_code, resp.text
+
+
+def _extract_content(status_code: int, body_text: str) -> str:
+    data = json.loads(body_text)
+    if status_code >= 400:
+        raise DescribeError(f"HTTP {status_code}: {body_text[:300]}")
+    return data["choices"][0]["message"]["content"]
+
+
+def _try_local(image_path: Path, prompt: str, _retried: bool = False) -> Result:
+    start = time.monotonic()
+    was_already_healthy = server.status()["healthy"]
+    base_url = server.ensure_running(wait_ready=True)
+    timeout = server.WARM_TIMEOUT_SECONDS if was_already_healthy else server.COLD_START_GRACE_SECONDS
+
+    # ask the running server what model id it's actually serving
+    try:
+        models_resp = requests.get(f"{base_url}/v1/models", timeout=5)
+        model_id = models_resp.json()["data"][0]["id"]
+    except (requests.RequestException, KeyError, IndexError, ValueError):
+        model_id = "local"
+
+    image_data_url = _encode_image(image_path)
+    payload = _build_payload(model_id, image_data_url, prompt)
+    try:
+        status_code, body_text = _post(f"{base_url}/v1/chat/completions", payload, {}, timeout)
+    except requests.ConnectionError:
+        # The health check can pass but the server still crash on the first
+        # real image request (e.g. a GPU compute-graph allocation failure
+        # that only manifests once the vision encoder actually runs — see
+        # server._gpu_offload_requested). One-shot recovery: force a CPU
+        # restart and retry before giving up on the local tier entirely.
+        if _retried:
+            raise
+        server.force_cpu_restart()
+        return _try_local(image_path, prompt, _retried=True)
+
+    text = _extract_content(status_code, body_text)
+    latency = time.monotonic() - start
+
+    if _is_low_content(text):
+        raise DescribeError(f"local model returned low-content output: {text!r}")
+
+    return Result(text=text, backend="local", model=model_id, latency_s=latency)
+
+
+def _try_ollama_cloud(image_path: Path, prompt: str, model: str, keys: dict) -> Result:
+    api_key = os.environ.get("OLLAMA_API_KEY_LLMCALL") or os.environ.get("OLLAMA_API_KEY") or keys.get("OLLAMAAPIKEY")
+    if not api_key:
+        raise DescribeError("no Ollama Cloud API key found (OLLAMA_API_KEY_LLMCALL / OLLAMAAPIKEY)")
+
+    start = time.monotonic()
+    image_data_url = _encode_image(image_path)
+    payload = _build_payload(model, image_data_url, prompt)
+    headers = {"Authorization": f"Bearer {api_key}"}
+    status_code, body_text = _post(OLLAMA_CLOUD_URL, payload, headers, timeout=30)
+    if _is_credit_exhausted(status_code, body_text):
+        raise _CreditExhausted(f"Ollama Cloud: HTTP {status_code}: {body_text[:200]}")
+    text = _extract_content(status_code, body_text)
+    latency = time.monotonic() - start
+    return Result(text=text, backend="ollama_cloud", model=model, latency_s=latency)
+
+
+def _try_openrouter(image_path: Path, prompt: str, model: str, keys: dict) -> Result:
+    api_key = os.environ.get("OPENROUTER_API_KEY") or keys.get("OPENROUTERAPIKEY")
+    if not api_key:
+        raise DescribeError("no OpenRouter API key found (OPENROUTER_API_KEY / OPENROUTERAPIKEY)")
+
+    start = time.monotonic()
+    image_data_url = _encode_image(image_path)
+    payload = _build_payload(model, image_data_url, prompt)
+    headers = {"Authorization": f"Bearer {api_key}"}
+    status_code, body_text = _post(OPENROUTER_URL, payload, headers, timeout=30)
+    text = _extract_content(status_code, body_text)
+    latency = time.monotonic() - start
+    return Result(text=text, backend="openrouter", model=model, latency_s=latency)
+
+
+class _CreditExhausted(DescribeError):
+    pass
+
+
+def describe(
+    image_path: str | Path,
+    prompt: str = OCR_PROMPT,
+    ollama_model: str = DEFAULT_OLLAMA_VISION_MODEL,
+    openrouter_model: str = DEFAULT_OPENROUTER_VISION_MODEL,
+) -> Result:
+    """Describe/transcribe an image, falling through local -> Ollama Cloud -> OpenRouter."""
+    image_path = Path(image_path)
+    if not image_path.exists():
+        raise DescribeError(f"image not found: {image_path}")
+
+    keys = _load_keys()
+    fallback_reason = None
+
+    try:
+        result = _try_local(image_path, prompt)
+        _log(result)
+        return result
+    except (DescribeError, requests.RequestException, server.ServerError) as e:
+        fallback_reason = f"local failed: {e}"
+        logger.warning(fallback_reason)
+
+    try:
+        result = _try_ollama_cloud(image_path, prompt, ollama_model, keys)
+        result.fallback_reason = fallback_reason
+        _log(result)
+        return result
+    except _CreditExhausted as e:
+        fallback_reason = f"{fallback_reason} | ollama cloud credits exhausted: {e}"
+        logger.warning(str(e))
+    except (DescribeError, requests.RequestException) as e:
+        fallback_reason = f"{fallback_reason} | ollama cloud failed: {e}"
+        logger.warning(str(e))
+
+    result = _try_openrouter(image_path, prompt, openrouter_model, keys)
+    result.fallback_reason = fallback_reason
+    _log(result)
+    return result
+
+
+def _log(result: Result) -> None:
+    msg = f"backend={result.backend} model={result.model} latency={result.latency_s:.2f}s"
+    if result.fallback_reason:
+        msg += f" fallback_reason={result.fallback_reason!r}"
+    logger.info(msg)

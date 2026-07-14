@@ -1,0 +1,125 @@
+# Eagle Eyes 🦅👁️
+
+Give text-only LLM agents eyes.
+
+Many strong coding/agentic models (GLM-4.7, DeepSeek, Kimi-K2.7-code, …)
+have no native vision support. Eagle Eyes is a small local-first backend
+that lets any agent "look at" an image — a screenshot, a document scan, a
+diagram — by routing it through an OCR/vision model and returning a Markdown
+description or transcription.
+
+## How it works
+
+Every `describe(image)` call falls through three tiers:
+
+1. **Local** — a tiny (0.9B parameter) OCR model, [GLM-OCR](https://huggingface.co/ggml-org/GLM-OCR-GGUF),
+   served on-demand by `llama-server` (llama.cpp). Free, private, ~1GB
+   footprint — comfortably fits even a 4GB laptop GPU, and runs fine on CPU
+   alone if you don't want to bother with GPU offload.
+2. **Ollama Cloud** — a cheap vision-capable cloud model, used when the
+   local server is unreachable, times out, or returns a low-content/garbage
+   response.
+3. **OpenRouter** — used when Ollama Cloud specifically fails due to
+   exhausted subscription credits, or is itself unreachable.
+
+Every call logs which backend served it, the latency, and — if a fallback
+fired — why, so you can tell "used the free local model" apart from "burned
+a cloud credit" apart from "everything's on fire."
+
+## Why local-first
+
+Running the OCR model locally means:
+- **Free** — no per-image API cost for the common case.
+- **Private** — screenshots/documents never leave your machine unless the
+  local tier fails.
+- **Fast once warm** — sub-second responses after the first (cold-start)
+  request, since the server stays resident for a while (auto-idle-shutdown
+  after inactivity, see [SETUP.md](SETUP.md)).
+
+## Install
+
+See [SETUP.md](SETUP.md) for the full walkthrough. Quick version:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e .
+eagle-eyes describe path/to/image.png
+```
+
+## Usage
+
+```bash
+# single image -> prints Markdown to stdout
+eagle-eyes describe screenshot.png
+
+# batch -> writes <image>.description.md next to each source file
+eagle-eyes describe *.png --batch
+
+# custom output directory + prompt
+eagle-eyes describe *.png --out-dir ./descriptions --prompt "Describe this UI screenshot in detail."
+
+# manage the local server directly
+eagle-eyes server start | stop | status
+```
+
+As a library:
+
+```python
+from eagle_eyes.describe import describe
+
+result = describe("screenshot.png")
+print(result.backend, result.text)
+```
+
+As an MCP tool (for MCP-capable agent clients):
+
+```bash
+pip install -e ".[mcp]"
+python -m eagle_eyes.mcp_server
+```
+
+## Integrations
+
+- **OpenCode** — a plugin tool (`vision_describe`) plus a message-transform
+  hook so both explicit "look at this file" requests and pasted image
+  attachments work for text-only models.
+- **Hermes** (NousResearch agent framework) — wired into its
+  `auxiliary.vision` task via a per-task `base_url` override, so
+  `vision_analyze` and browser-screenshot analysis route through the local
+  model first.
+
+Both integrations just shell out to / call into this package — the fallback
+logic lives here, once.
+
+## Model choice
+
+GLM-OCR (0.9B) is the default. Documented, easy-to-swap alternatives if you
+need something different:
+
+| Model | Size | Notes |
+|---|---|---|
+| GLM-OCR (default) | 0.9B | Purpose-built document OCR |
+| PaddleOCR-VL | 0.9B | Comparable size, stronger multilingual |
+| DeepSeek-OCR | 3.3B | Best OCR benchmarks, needs more VRAM/RAM |
+| Moondream2 | 1.9B | Better for general photo/scene captioning |
+
+Swap by setting `EAGLE_EYES_HF_REPO` to a different `ggml-org`-style GGUF
+repo — same `llama-server -hf` mechanism, no code changes.
+
+## Status / roadmap
+
+Early, actively developed, built for personal use first. Planned before a
+wider release:
+- Broader test coverage against real Ollama Cloud / OpenRouter responses
+  (current tests cover the pure logic; live API calls are smoke-tested
+  manually).
+- Parallel cloud batching for large image sets (currently sequential by
+  design — see `eagle_eyes/describe.py`).
+- Verified support for AMD/Intel GPU offload paths (currently CPU-default
+  due to an NVIDIA Vulkan driver issue on the original dev machine — GPU
+  offload is opt-in via `EAGLE_EYES_FORCE_GPU=1`, see `eagle_eyes/server.py`).
+
+Contributions and issues welcome once this goes public.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

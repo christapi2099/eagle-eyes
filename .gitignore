@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.env
+*.log
+
+# local model/binary cache (downloaded on demand, not checked in)
+bin/
+models/
+*.gguf
+
+# runtime state
+*.pid
+*.lock

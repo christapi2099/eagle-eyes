@@ -1,0 +1,24 @@
+[project]
+name = "eagle-eyes"
+version = "0.1.0"
+description = "Give text-only LLM agents eyes: a local-first OCR/vision backend with cloud fallback"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+eagle-eyes = "eagle_eyes.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["eagle_eyes*"]
