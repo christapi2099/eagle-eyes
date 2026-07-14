@@ -106,7 +106,7 @@ eagle-eyes describe page-*.png --batch --out-dir ./descriptions
 Verified working end-to-end this way, including on a 1275×1650px page
 (2726 vision tokens) through the local tier. Native multi-page PDF support
 (auto-rasterize + describe each page) is on the roadmap below, not built
-yet.
+yet — see the design note there for the planned approach.
 
 ## Integrations
 
@@ -152,9 +152,19 @@ wider release:
   `EAGLE_EYES_FORCE_GPU=0` disables it. AMD/Intel Vulkan paths aren't
   verified yet — they may just work, or may hit a different variant of the
   same underlying issue).
-- Native multi-page PDF support (rasterize pages, run describe() per page)
-  — not built yet; feed pre-rasterized page images (e.g. via `pdftoppm`)
-  for now. See "Does this work on PDFs?" below.
+- Native PDF support — not built yet, but the design is settled: **don't
+  reach for a dedicated PDF-OCR ML model** (MinerU, dots.ocr,
+  PaddleOCR-VL — real added dependencies, built for high-volume/complex
+  layout pipelines that this tool doesn't need). Instead, a `describe_pdf()`
+  should (1) try `pdftotext file.pdf -` first — most "digital" PDFs
+  (exported from Word, LaTeX, invoicing software, web pages) already have
+  an embedded text layer; extracting it is instant, free, and 100% accurate
+  since there's no OCR guessing at all; (2) only fall back to
+  `pdftoppm`-rasterize + the existing three-tier `describe()` per page when
+  that text layer is empty/garbage (i.e. an actually scanned/photographed
+  document). Both `pdftotext` and `pdftoppm` are poppler-utils — already a
+  dependency, no new install. See "Does this work on PDFs?" above for the
+  manual rasterize-first workflow this replaces once built.
 
 Contributions and issues welcome once this goes public.
 
