@@ -64,10 +64,20 @@ from environment variables or from `~/Documents/apikeysopenrouterdeepseek`
 | Ollama Cloud | `OLLAMA_API_KEY_LLMCALL`, `OLLAMA_API_KEY` | `OLLAMAAPIKEY` |
 | OpenRouter | `OPENROUTER_API_KEY` | `OPENROUTERAPIKEY` |
 
-Set `EAGLE_EYES_OLLAMA_VISION_MODEL` / pass `ollama_model=` to
-`describe()` to override the default Ollama Cloud vision model — verify the
-current vision-capable model ID against `https://ollama.com/v1/models` (the
-default in `eagle_eyes/describe.py` may drift from what's actually hosted).
+Defaults (verified 2026-07-14 against live `https://ollama.com/v1/models`
+and `https://openrouter.ai/api/v1/models` + `models.dev` capability
+metadata — not guessed): **`gemma3:4b`** on Ollama Cloud (cheapest
+confirmed vision-capable model actually hosted there — note `qwen3-vl`
+does *not* exist on Ollama Cloud, and every `glm-*` entry there is
+text-only), and **`google/gemini-2.5-flash-lite`** on OpenRouter. These
+catalogs change over time — re-check with:
+```bash
+curl -s https://ollama.com/v1/models | python3 -m json.tool
+curl -s https://openrouter.ai/api/v1/models | python3 -c \
+  "import json,sys; [print(m['id']) for m in json.load(sys.stdin)['data'] if 'image' in m.get('architecture',{}).get('input_modalities',[])]"
+```
+Override via `EAGLE_EYES_OLLAMA_VISION_MODEL` / `EAGLE_EYES_OPENROUTER_VISION_MODEL`
+env vars, or `ollama_model=` / `openrouter_model=` passed to `describe()`.
 
 ## 5. Verify end-to-end
 
