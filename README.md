@@ -146,10 +146,12 @@ wider release:
 - Parallel cloud batching for large image sets (currently sequential by
   design — see `eagle_eyes/describe.py`).
 - Verified support for AMD/Intel GPU offload paths (NVIDIA Vulkan is
-  verified working — a suspected driver bug turned out to be a known
-  llama.cpp memory-budgeting issue, fixed by capping context size, see
-  SETUP.md — but GPU offload stays opt-in via `EAGLE_EYES_FORCE_GPU=1`
-  until verified on other GPU vendors too).
+  verified working and is now the default when an NVIDIA GPU is present —
+  a suspected driver bug turned out to be a known llama.cpp
+  memory-budgeting issue, fixed by capping context size, see SETUP.md;
+  `EAGLE_EYES_FORCE_GPU=0` disables it. AMD/Intel Vulkan paths aren't
+  verified yet — they may just work, or may hit a different variant of the
+  same underlying issue).
 - Native multi-page PDF support (rasterize pages, run describe() per page)
   — not built yet; feed pre-rasterized page images (e.g. via `pdftoppm`)
   for now. See "Does this work on PDFs?" below.

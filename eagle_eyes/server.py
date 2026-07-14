@@ -60,7 +60,7 @@ def _has_nvidia_gpu() -> bool:
 
 
 def _gpu_offload_requested() -> bool:
-    """GPU offload is opt-in (EAGLE_EYES_FORCE_GPU=1), not the default.
+    """GPU offload is now the default when an NVIDIA GPU is present.
 
     History: this originally crashed on this machine (NVIDIA T600, 4GB VRAM,
     driver 535.309.01) with ErrorOutOfDeviceMemory allocating the ~500MB
@@ -75,13 +75,17 @@ def _gpu_offload_requested() -> bool:
     verified working (zero crashes, ~1.0-1.3s warm vs CPU's ~1.8s) across
     repeated real requests, including large images (2700+ vision tokens).
 
-    Kept opt-in anyway: this fix is verified on one machine/driver/GPU
-    combination, not proven universal. CPU is a safe, still-fast default
-    (~1.8s/image warm) for anyone who hasn't verified GPU offload works on
-    their own hardware; EAGLE_EYES_FORCE_GPU=1 is a one-line opt-in once you
-    have.
+    Flipped to default-on 2026-07-14 now that the fix is verified. This is
+    still only verified on one machine/driver/GPU combination, not proven
+    universal — if you hit a crash on different hardware,
+    describe.py._try_local's one-shot CPU-restart-and-retry is the safety
+    net, and EAGLE_EYES_FORCE_GPU=0 disables GPU offload outright (e.g. to
+    avoid VRAM contention with other CUDA work, or if your Vulkan
+    driver/GPU combination doesn't handle this reliably).
     """
-    return _has_nvidia_gpu() and os.environ.get("EAGLE_EYES_FORCE_GPU") == "1"
+    if not _has_nvidia_gpu():
+        return False
+    return os.environ.get("EAGLE_EYES_FORCE_GPU") != "0"
 
 
 def _pick_release_asset(assets: list[dict]) -> dict:
